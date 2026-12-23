@@ -1,0 +1,14 @@
+.env
+.env.*
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+src/my_agent/memory/long_term/memory.md
+src/my_agent/memory/long_term/memory.lock
+src/my_agent/memory/long_term/.memory-*
+
+src/my_agent/memory/short_term/sessions/
+
+src/my_agent/tools/tool_result/*
+!src/my_agent/tools/tool_result/.gitkeep
