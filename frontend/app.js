@@ -86,28 +86,84 @@ async function readStream(response, onEvent) {
   return result;
 }
 
-async function submitMessage(text) {
-  if (!sessionId || pending || !text.trim()) return;
+const flowPause = document.querySelector('#flow-pause');
+const flowResume = document.querySelector('#flow-resume');
+const flowEnd = document.querySelector('#flow-end');
+const flowStep = document.querySelector('#flow-step');
+const flowBadge = document.querySelector('#flow-status');
+let checkpoint = null;
+const nodeNames = {begin:'载入任务', think:'模型决策', gate:'工具调用前', act:'执行工具',
+                   respond:'核对答案', limit_hit:'步数上限', closed:'收尾'};
+function renderFlow(info) {
+  const labels = {paused:'已暂停', interrupted:'可恢复', completed:'已完成',
+                  uncertain:'结果待核对', abandoned:'已结束', limited:'步数上限', empty:'待开始'};
+  checkpoint = info.resumable ? info.checkpoint_id : null;
+  flowBadge.textContent = labels[info.status] || '待开始';
+  const parts = [];
+  if (info.limit) parts.push('第 ' + info.step + ' / ' + info.limit + ' 步');
+  if (info.next?.length) parts.push('恢复节点 ' + (nodeNames[info.next[0]] || info.next[0]));
+  if (info.tools?.length) parts.push('涉及工具 ' + info.tools.join('、'));
+  if (info.checkpoint_id) parts.push('检查点 ' + info.checkpoint_id.slice(0,8));
+  flowStep.textContent = parts.join(' · ') || '发送消息后显示执行节点';
+  flowStep.title = info.checkpoint_id || '';
+  document.querySelector('#flow-option').hidden = Boolean(checkpoint);
+  document.querySelector('#flow-actions').hidden = !checkpoint;
+  if (checkpoint) notice.textContent = '本轮尚未结束，请在执行流程中继续或结束。';
+}
+async function refreshFlow() {
+  const id = sessionId;
+  try {
+    const info = await api('/api/sessions/' + id + '/workflow');
+    if (id === sessionId) renderFlow(info);
+  } catch {
+    if (id === sessionId) flowBadge.textContent = '刷新重试';
+  }
+}
+flowResume.onclick = () => submitMessage('', checkpoint);
+flowEnd.onclick = async () => {
+  if (pending || !checkpoint || !confirm('结束本轮并保留已有记录？已执行的操作不会撤销。')) return;
+  busy(true);
+  try {
+    const response = await fetch('/api/sessions/' + sessionId + '/abandon', {
+      method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({checkpoint_id:checkpoint})
+    });
+    if (!response.ok) throw new Error((await response.json()).detail);
+    renderFlow(await response.json());
+    notice.textContent = '本轮已结束，历史已保留';
+  } catch (error) { notice.textContent = error.message; await refreshFlow(); }
+  finally { busy(false); }
+};
+
+async function submitMessage(text, resume=null) {
+  if (!sessionId || pending || (!resume && (!text.trim() || checkpoint))) return;
   text = text.trim();
   busy(true);
   notice.textContent = '';
-  addMessage('user', text);
+  flowBadge.textContent = '运行中';
+  if (!resume) addMessage('user', text);
   input.value = '';
   input.style.height = 'auto';
   try {
     const response = await fetch('/api/chat/stream', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({message: text, session_id: sessionId})
+      body: JSON.stringify(resume ? {session_id:sessionId, resume}
+                                : {message:text, session_id:sessionId, pause_before_tools:flowPause.checked})
     });
     if (!response.ok) throw new Error('请求失败，请稍后重试。');
     const data = await readStream(response, event => {
+      if (event.workflow_node && !event.agent_id) {
+        flowStep.textContent = '第 ' + event.step + ' / ' + event.limit + ' 步 · ' + nodeNames[event.workflow_node];
+      }
       if (event.kind === 'token') tokenIn(event.text);
       else if (event.kind === 'context') pushContext(event);
+      else if (event.kind === 'board') renderBoard(event.tasks);
+      else if (event.kind === 'mail') renderMail(event.messages);
+      else if (event.kind === 'members') renderMembers(event.members);
       else if (event.run) updateRun(event);
     });
     finishLive();
-    addMessage('assistant', data.reply);
+    if (data.reply !== null) addMessage('assistant', data.reply);
     if (data.compressed) notice.textContent = '已自动压缩，原记录仍可回看';
     loadSessions();
     refreshPlan();
@@ -116,10 +172,13 @@ async function submitMessage(text) {
     live.text = '';
     addMessage('assistant', '请求失败：' + error.message, true);
   } finally {
+    refreshMembers();
+    refreshMail();
+    refreshBoard();
+    await refreshFlow();
     busy(false);
-    send.disabled = false;
-    input.disabled = false;
-    input.focus();
+    if (checkpoint) workspace.classList.add('open');
+    else input.focus();
   }
 }
 form.addEventListener('submit', event => {event.preventDefault(); submitMessage(input.value);});
@@ -177,7 +236,8 @@ async function api(url, method='GET', body) {
 
 function busy(value) {
   pending = value;
-  for (const el of [send, input, createButton, compactButton]) el.disabled = value;
+  for (const el of [send, input, compactButton]) el.disabled = value || Boolean(checkpoint);
+  for (const el of [createButton, flowPause, flowResume, flowEnd]) el.disabled = value;
 }
 
 async function loadSessions() {
@@ -219,7 +279,17 @@ async function openSession(id, create=false) {
     records.length = 0;
     runs.clear();
     resetPanels();
+    renderFlow({});
+    flowPause.checked = false;
+    renderBoard([]);
+    refreshBoard();
+    renderMail([]);
+    refreshMail();
+    renderMembers([]);
+    refreshMembers();
     notice.textContent = '';
+    await refreshFlow();
+    if (checkpoint) workspace.classList.add('open');
     for (const item of items) {
       addMessage(item.role, item.content);
       for (const event of item.contexts || []) pushContext(event);
@@ -297,6 +367,131 @@ const activityBody = document.querySelector('#activity-body');
 const activityBadge = document.querySelector('#activity-badge');
 const runs = new Map();
 
+let boardVersion = 0;
+async function refreshBoard() {
+  const id = sessionId, version = ++boardVersion;
+  if (!id) return;
+  try {
+    const tasks = await api('/api/sessions/' + id + '/board');
+    if (id === sessionId && version === boardVersion) renderBoard(tasks);
+  } catch {
+    if (version === boardVersion) document.querySelector('#board-count').textContent = '同步失败';
+  }
+}
+
+function renderBoard(tasks) {
+  boardVersion++;
+  const box = document.querySelector('#board');
+  const open = new Set(Array.from(box.querySelectorAll('details[open]'), el => el.dataset.id));
+  const done = tasks.filter(t => t.status === 'completed').length;
+  document.querySelector('#board-count').textContent = tasks.length ? done + ' / ' + tasks.length + ' 完成' : '';
+  box.replaceChildren();
+  box.classList.toggle('ws-empty', !tasks.length);
+  if (!tasks.length) box.textContent = '暂无团队任务';
+  const labels = {completed:'已完成', in_progress:'执行中', failed:'失败'};
+  const ids = list => list.map(i => '#' + i).join('、');
+  const sorted = [...tasks].sort((a,b) => Number(a.status === 'completed') - Number(b.status === 'completed'));
+  for (const t of sorted) {
+    const row = document.createElement('details');
+    row.dataset.id = String(t.task_id);
+    row.open = open.has(row.dataset.id);
+    row.dataset.state = t.blocked_by.length ? 'blocked' : t.status;
+    const head = document.createElement('summary');
+    head.textContent = '#' + t.task_id + ' ' + t.title;
+    const info = document.createElement('small');
+    const owner = t.owner === '@lead' ? '主智能体' : t.owner || '未指派';
+    const state = labels[t.status] || (t.ready ? (t.owner ? '待领取' : '开放领取') : '等待 ' + ids(t.blocked_by));
+    info.textContent = state + ' · ' + owner + ' · v' + t.revision;
+    head.append(info);
+    row.append(head);
+    const lines = [t.description];
+    if (t.depends_on.length) lines.push('前置任务 ' + ids(t.depends_on));
+    if (t.result) lines.push((t.status === 'failed' ? '失败原因 ' : '成果 ') + t.result);
+    for (const line of lines) {
+      const p = document.createElement('p');
+      p.textContent = line;
+      row.append(p);
+    }
+    box.append(row);
+  }
+}
+
+let mailVersion = 0;
+async function refreshMail() {
+  const id = sessionId, version = ++mailVersion;
+  if (!id) return;
+  try {
+    const list = await api('/api/sessions/' + id + '/mail');
+    if (id === sessionId && version === mailVersion) renderMail(list);
+  } catch {
+    if (version === mailVersion) document.querySelector('#mail-count').textContent = '同步失败';
+  }
+}
+
+function renderMail(list) {
+  mailVersion++;
+  const box = document.querySelector('#team-mail');
+  const label = document.querySelector('#mail-count');
+  const expanded = new Set(Array.from(box.querySelectorAll('details[open]'), item => item.dataset.id));
+  label.textContent = list.length ? '最近 ' + list.length + ' 条' : '';
+  box.classList.toggle('ws-empty', !list.length);
+  box.replaceChildren();
+  if (!list.length) box.textContent = '暂无团队消息';
+  const name = s => s === '@lead' ? '主智能体' : s === '@board' ? '任务看板' : s;
+  for (const m of list) {
+    const row = document.createElement('details');
+    row.dataset.id = m.message_id;
+    row.open = expanded.has(m.message_id);
+    const head = document.createElement('summary');
+    const status = document.createElement('span');
+    status.textContent = m.delivered_at ? '已入上下文' : '待投递';
+    status.title = '进入上下文不代表任务已完成';
+    head.append(name(m.sender) + ' → ' + name(m.recipient), status);
+    const body = document.createElement('p');
+    body.textContent = m.body;
+    const stamp = document.createElement('small');
+    stamp.textContent = new Date(m.created_at).toLocaleString() + ' · ' + m.message_id.slice(0,8);
+    stamp.title = m.message_id;
+    row.append(head, body, stamp);
+    box.append(row);
+  }
+}
+
+const memberStates = {idle:'空闲', queued:'排队中', running:'执行中', failed:'失败',
+                      interrupted:'已中断', stopped:'已关闭'};
+let memberVersion = 0;
+async function refreshMembers() {
+  const id = sessionId, version = ++memberVersion;
+  if (!id) return;
+  try {
+    const list = await api('/api/sessions/' + id + '/members');
+    if (id === sessionId && version === memberVersion) renderMembers(list);
+  } catch {
+    if (version === memberVersion) document.querySelector('#members').textContent = '成员状态加载失败';
+  }
+}
+
+function renderMembers(list) {
+  memberVersion++;
+  const box = document.querySelector('#members');
+  const active = list.filter(m => m.status !== 'stopped');
+  document.querySelector('#members-count').textContent = active.length + ' / 5';
+  box.replaceChildren();
+  box.classList.toggle('ws-empty', !list.length);
+  if (!list.length) box.textContent = '暂无后台成员';
+  for (const member of [...active, ...list.filter(m => m.status === 'stopped')]) {
+    const row = document.createElement('div');
+    row.className = 'team-member';
+    row.dataset.state = member.status;
+    row.innerHTML = '<b></b><span></span><small></small>';
+    row.querySelector('b').textContent = member.name;
+    row.querySelector('span').textContent = memberStates[member.status] || member.status;
+    row.querySelector('small').textContent = member.role + ' · ' + member.runs + ' 次 · ' + member.agent_id.slice(0,8);
+    row.title = 'agent_id ' + member.agent_id + (member.job_id ? ' · job_id ' + member.job_id : '');
+    box.append(row);
+  }
+}
+
 function resetPanels() {
   planBody.className = 'ws-body ws-empty';
   planBody.textContent = '当前会话暂无活动计划';
@@ -312,27 +507,41 @@ function resetPanels() {
 
 function fmtTokens(n) { return Number(n || 0).toLocaleString(); }
 
+const modeNames = {isolated:'独立 · Isolated', selective:'部分继承 · Selective', fork:'全量继承 · Fork'};
+
 function updateRun(event) {
   let run = runs.get(event.run);
   if (!run) {
+    if (!runs.size) activityBody.replaceChildren();
     activityBody.classList.remove('ws-empty');
     const card = document.createElement('article');
     card.className = 'run';
-    card.innerHTML = '<header><b></b><strong></strong></header><div class="run-prompt"></div>' +
+    card.innerHTML = '<header><b></b><strong></strong></header><div class="run-mode" hidden></div><div class="run-prompt"></div>' +
       '<div class="run-metrics"></div><div class="run-tools"></div>';
     activityBody.append(card);
     run = {card, el: {}};
     runs.set(event.run, run);
   }
   const el = run.el;
-  const main = !event.agent_id;
+  const main = !event.agent_id && !event.context_mode;
   if (run.main === undefined) {
     run.main = main;
     run.index = Array.from(runs.values()).filter(r => r !== run && r.main === main).length + 1;
   }
-  run.card.querySelector('b').textContent = main ? '主任务' : '委派 ' + String(run.index).padStart(2,'0');
+  run.card.querySelector('b').textContent = main ? '主任务' : (event.background ? '后台委派 ' : '委派 ') + String(run.index).padStart(2,'0');
+  if (event.member_name) run.card.querySelector('b').textContent += ' · ' + event.member_name;
   run.card.querySelector('header strong').textContent = event.state + (event.error ? ' · ' + event.error : '');
   run.card.dataset.phase = !event.done ? 'live' : (event.state === '完成' ? 'ok' : 'warn');
+  const mode = run.card.querySelector('.run-mode');
+  mode.hidden = main;
+  if (!main) {
+    const label = modeNames[event.context_mode] || '独立 · Isolated（旧记录）';
+    mode.textContent = event.resumed ? '恢复原分支 · ' + label + ' · 未追加背景' : label +
+      (event.inherited_tokens != null ? ' · 新增背景约 ' + fmtTokens(event.inherited_tokens) + ' Tokens' : '');
+    mode.dataset.mode = event.context_mode || 'isolated';
+    mode.title = event.agent_id || '等待分配 ID';
+    if (event.background && event.agent_id) mode.textContent += ' · ID ' + event.agent_id.slice(0,8);
+  }
   const prompt = run.card.querySelector('.run-prompt');
   prompt.textContent = event.prompt || '';
   prompt.title = event.prompt || '';

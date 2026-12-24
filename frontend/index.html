@@ -4,9 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>My Agent · 对话</title>
-  <link rel="stylesheet" href="/static/style.css?v=ws1">
+  <link rel="stylesheet" href="/static/style.css?v=ws7">
   <script src="/static/vendor/marked.min.js?v=ws1" defer></script>
-  <script src="/static/app.js?v=ws1" defer></script>
+  <script src="/static/app.js?v=ws7" defer></script>
 </head>
 <body>
 <main class="app">
@@ -29,8 +29,31 @@
   </section>
   <aside class="workspace" id="workspace">
     <div class="ws-card">
+      <div class="ws-head">执行流程 · LangGraph <span id="flow-status" class="pill">待开始</span></div>
+      <div class="ws-body" id="flow">
+        <div id="flow-step" aria-live="polite">发送消息后显示执行节点</div>
+        <label id="flow-option"><input type="checkbox" id="flow-pause">首次调用工具前暂停</label>
+        <div id="flow-actions" hidden>
+          <button type="button" class="ghost-btn" id="flow-resume">继续执行</button>
+          <button type="button" class="ghost-btn" id="flow-end">结束本轮</button>
+        </div>
+      </div>
+    </div>
+    <div class="ws-card">
       <div class="ws-head">🧭 主线计划 <span id="plan-badge" class="pill"></span></div>
       <div id="plan-body" class="ws-body ws-empty">当前会话暂无活动计划</div>
+    </div>
+    <div class="ws-card">
+      <div class="ws-head">共享任务看板 <span id="board-count" class="pill"></span></div>
+      <div id="board" class="ws-body ws-empty" aria-live="polite">暂无团队任务</div>
+    </div>
+    <div class="ws-card">
+      <div class="ws-head">会话成员 <span id="members-count" class="pill"></span></div>
+      <div id="members" class="ws-body ws-empty" aria-live="polite">暂无后台成员</div>
+    </div>
+    <div class="ws-card">
+      <div class="ws-head">团队通信 <span id="mail-count" class="pill"></span></div>
+      <div id="team-mail" class="ws-body ws-empty" aria-live="polite">暂无团队消息</div>
     </div>
     <div class="ws-card">
       <div class="ws-head">⚡ 执行活动 <span id="activity-badge" class="pill"></span></div>

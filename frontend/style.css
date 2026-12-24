@@ -140,3 +140,38 @@ body{margin:0}
   .workspace{position:absolute;right:0;top:0;bottom:0;transform:translateX(100%);transition:transform .2s;z-index:10;box-shadow:-8px 0 30px #00000022}
   .workspace.open{transform:none}
 }
+
+.run-mode{margin:6px 0;padding:5px 8px;font-size:12px;border-radius:6px;background:#e7f4ee;color:#195b48;overflow-wrap:anywhere}
+.run-mode[data-mode="selective"]{background:#eaf1fb;color:#295482}
+.run-mode[data-mode="fork"]{background:#fff0df;color:#854218}
+
+#members{max-height:250px;overflow:auto}
+.team-member{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 8px;overflow-wrap:anywhere}
+.team-member+.team-member{border-top:1px solid var(--border-soft);margin-top:8px;padding-top:8px}
+.team-member small{grid-column:1/-1;color:var(--muted);font-size:11px}
+.team-member span{color:var(--accent)}
+.team-member[data-state=idle] span{color:var(--ok)}
+.team-member[data-state=stopped]{color:var(--muted)}
+.team-member[data-state=failed] span,.team-member[data-state=interrupted] span{color:var(--bad)}
+
+#team-mail{max-height:260px;overflow:auto;overflow-wrap:anywhere}
+#team-mail details+details{border-top:1px solid var(--border-soft);margin-top:8px;padding-top:8px}
+#team-mail summary{cursor:pointer;font-weight:600}
+#team-mail summary span{margin-left:8px;font-weight:400;color:var(--accent);font-size:11px;white-space:nowrap}
+#team-mail p{white-space:pre-wrap;margin:6px 0}
+#team-mail small{color:var(--muted)}
+
+#board{max-height:315px;overflow:auto;overflow-wrap:anywhere}
+#board details+details{border-top:1px solid var(--border-soft);margin-top:8px;padding-top:8px}
+#board summary{cursor:pointer;font-weight:600}
+#board small{display:block;font-weight:400;color:var(--accent);font-size:11px}
+#board [data-state=blocked] small{color:var(--muted)}
+#board [data-state=completed] small{color:var(--ok)}
+#board [data-state=failed] small{color:var(--bad)}
+#board p{white-space:pre-wrap;margin:6px 0}
+
+#flow-step{overflow-wrap:anywhere;color:var(--muted);font-variant-numeric:tabular-nums}
+#flow-option:not([hidden]),#flow-actions:not([hidden]){display:flex;gap:6px;align-items:center;margin-top:8px}
+#flow-option{cursor:pointer}
+#flow-pause{accent-color:var(--accent);margin:0}
+#flow-resume{background:var(--accent);color:white}
