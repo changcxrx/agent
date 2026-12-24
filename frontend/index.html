@@ -4,30 +4,51 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>My Agent · 对话</title>
-  <link rel="stylesheet" href="/static/style.css">
-  <script src="/static/app.js" defer></script>
+  <link rel="stylesheet" href="/static/style.css?v=ws1">
+  <script src="/static/vendor/marked.min.js?v=ws1" defer></script>
+  <script src="/static/app.js?v=ws1" defer></script>
 </head>
 <body>
-  <main class="app">
-    <header class="header"><div class="brand-icon">✳</div><div><strong>My Agent</strong><span>你的智能助手</span></div><button id="memory-open" class="memory-open" type="button">长期记忆</button></header>
-    <nav class="sessions">
-      <select id="sessions" aria-label="切换会话"></select>
-      <button id="create" type="button">＋ 新建会话</button>
-      <button id="compact" type="button">全量压缩</button>
+<main class="app">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-icon">✳</span><div><strong>My Agent</strong><span>你的智能助手</span></div></div>
+    <button id="create" class="new-chat" type="button">＋ 新对话</button>
+    <nav id="session-list" class="session-list" aria-label="会话列表"></nav>
+    <button id="memory-open" class="side-btn" type="button">📔 长期记忆</button>
+  </aside>
+  <section class="chat-col">
+    <header class="chat-head">
+      <button id="ws-toggle" class="icon-btn" type="button" title="切换工作区">◫</button>
       <small id="notice" role="status"></small>
-    </nav>
+      <button id="compact" class="ghost-btn" type="button">全量压缩</button>
+    </header>
     <section id="messages" class="messages" aria-live="polite">
       <div class="welcome" id="welcome"><div class="welcome-icon">✳</div><p class="eyebrow">MY AGENT</p><h1>你好，今天想聊些什么？</h1><p>提出问题、查询天气，或者探索一个新的想法。</p><div class="suggestions"><button type="button" data-prompt="现在几点了？">现在几点了？ <span>↗</span></button><button type="button" data-prompt="帮我查一下北京的天气">查一下北京的天气 <span>↗</span></button><button type="button" data-prompt="介绍一下 LangChain 是什么">了解 LangChain <span>↗</span></button></div></div>
     </section>
-    <footer class="composer-area"><form id="chat-form" class="composer"><label class="sr-only" for="input">输入消息</label><textarea id="input" rows="1" maxlength="4000" placeholder="输入消息，开始对话..." required></textarea><button id="send" type="submit" aria-label="发送消息">↑</button></form><p>内容由 AI 生成，请注意核实重要信息 · Enter 发送，Shift + Enter 换行</p></footer>
-    <dialog id="memory-dialog" class="memory-dialog">
-      <div class="memory-heading"><h2>长期记忆</h2><button id="memory-close" type="button" aria-label="关闭">×</button></div>
-      <p>记忆会在每次调用模型时加载。达到最大长度后，请手动删除部分内容再添加。</p>
-      <label for="memory-content">Markdown 内容</label>
-      <textarea id="memory-content" spellcheck="false"></textarea>
-      <div class="memory-footer"><span id="memory-count"></span><button id="memory-save" type="button">保存记忆</button></div>
-      <p id="memory-status" role="status"></p>
-    </dialog>
-  </main>
+    <footer class="composer-area"><form id="chat-form" class="composer"><label class="sr-only" for="input">输入消息</label><textarea id="input" rows="1" maxlength="4000" placeholder="输入消息，开始对话..." required></textarea><button id="send" type="submit" aria-label="发送消息">↑</button></form><p class="composer-hint">内容由 AI 生成，请注意核实重要信息 · Enter 发送，Shift + Enter 换行</p></footer>
+  </section>
+  <aside class="workspace" id="workspace">
+    <div class="ws-card">
+      <div class="ws-head">🧭 主线计划 <span id="plan-badge" class="pill"></span></div>
+      <div id="plan-body" class="ws-body ws-empty">当前会话暂无活动计划</div>
+    </div>
+    <div class="ws-card">
+      <div class="ws-head">⚡ 执行活动 <span id="activity-badge" class="pill"></span></div>
+      <div id="activity-body" class="ws-body ws-empty">发送消息后显示执行过程</div>
+    </div>
+    <div class="ws-card">
+      <div class="ws-head">📊 上下文用量</div>
+      <div id="context-body" class="ws-body ws-empty">发送消息后显示 token 构成</div>
+    </div>
+  </aside>
+  <dialog id="memory-dialog" class="memory-dialog">
+    <div class="memory-heading"><h2>长期记忆</h2><button id="memory-close" type="button" aria-label="关闭">×</button></div>
+    <p>记忆会在每次调用模型时加载。达到最大长度后，请手动删除部分内容再添加。</p>
+    <label for="memory-content">Markdown 内容</label>
+    <textarea id="memory-content" spellcheck="false"></textarea>
+    <div class="memory-footer"><span id="memory-count"></span><button id="memory-save" type="button">保存记忆</button></div>
+    <p id="memory-status" role="status"></p>
+  </dialog>
+</main>
 </body>
 </html>

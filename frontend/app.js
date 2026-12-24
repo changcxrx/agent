@@ -2,8 +2,25 @@ const form = document.querySelector('#chat-form');
 const input = document.querySelector('#input');
 const send = document.querySelector('#send');
 const messages = document.querySelector('#messages');
+const welcome = document.querySelector('#welcome');
+const notice = document.querySelector('#notice');
 
 let pending = false;
+let sessionId;
+const live = {row: null, body: null, text: '', raf: 0};
+
+function esc(text) {
+  return String(text).replace(/[&<>"']/g, c =>
+    ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+
+function md(text) {
+  if (window.marked && window.marked.parse) {
+    try { return window.marked.parse(text, {breaks: true}); }
+    catch (error) { console.warn('Markdown 渲染失败', error); }
+  }
+  return '<p>' + esc(text).replace(/\n/g, '<br>') + '</p>';
+}
 
 function addMessage(role, content, error = false) {
   document.querySelector('#welcome')?.remove();
@@ -13,25 +30,70 @@ function addMessage(role, content, error = false) {
   avatar.className = 'avatar';
   avatar.textContent = role === 'user' ? '我' : '✳';
   const bubble = document.createElement('div');
-  bubble.className = 'bubble';
-  bubble.textContent = content;
+  bubble.className = 'bubble md';
+  if (role === 'assistant') bubble.innerHTML = md(content);
+  else bubble.textContent = content;
   row.append(avatar, bubble);
   messages.append(row);
   messages.scrollTop = messages.scrollHeight;
   return row;
 }
+
+function tokenIn(text) {
+  if (!live.row) {
+    live.row = document.createElement('div');
+    live.row.className = 'message assistant';
+    live.row.innerHTML = '<div class="avatar">✳</div><div class="bubble md live-bubble"><span class="cursor"></span></div>';
+    live.body = live.row.querySelector('.bubble');
+    messages.append(live.row);
+  }
+  live.text += text;
+  if (!live.raf) live.raf = requestAnimationFrame(flushLive);
+}
+
+function flushLive() {
+  live.raf = 0;
+  live.body.innerHTML = md(live.text) + '<span class="cursor"></span>';
+  messages.scrollTop = messages.scrollHeight;
+}
+
+function finishLive() {
+  if (live.raf) { cancelAnimationFrame(live.raf); live.raf = 0; }
+  if (live.row) {
+    live.body.innerHTML = md(live.text);
+    live.row = live.body = null;
+    live.text = '';
+  }
+}
+
+async function readStream(response, onEvent) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '', result;
+  while (true) {
+    const {done, value} = await reader.read();
+    if (done) break;
+    const lines = (buffer + decoder.decode(value, {stream: true})).split('\n');
+    buffer = lines.pop();
+    for (const line of lines) {
+      const event = JSON.parse(line);
+      if (event.error && !event.run) throw new Error(event.error);
+      if (event.result) result = event.result;
+      else onEvent(event);
+    }
+  }
+  if (!result) throw new Error('连接中断，未收到最终回答');
+  return result;
+}
+
 async function submitMessage(text) {
   if (!sessionId || pending || !text.trim()) return;
   text = text.trim();
   busy(true);
   notice.textContent = '';
-  send.disabled = true;
-  input.disabled = true;
-  const userRow = addMessage('user', text);
+  addMessage('user', text);
   input.value = '';
   input.style.height = 'auto';
-  const waiting = addMessage('assistant', '正在思考…');
-  const monitor = createMonitor(waiting);
   try {
     const response = await fetch('/api/chat/stream', {
       method: 'POST',
@@ -39,17 +101,21 @@ async function submitMessage(text) {
       body: JSON.stringify({message: text, session_id: sessionId})
     });
     if (!response.ok) throw new Error('请求失败，请稍后重试。');
-    const data = await readStream(response, e => e.kind === 'context' ? addContext(userRow, e, true) : monitor.update(e));
-    waiting.remove();
+    const data = await readStream(response, event => {
+      if (event.kind === 'token') tokenIn(event.text);
+      else if (event.kind === 'context') pushContext(event);
+      else if (event.run) updateRun(event);
+    });
+    finishLive();
     addMessage('assistant', data.reply);
     if (data.compressed) notice.textContent = '已自动压缩，原记录仍可回看';
-    if (messages.querySelectorAll('.user').length === 1)
-      chooser.selectedOptions[0].text = text.slice(0,24) + ' · ' + sessionId.slice(0,6);
+    loadSessions();
+    refreshPlan();
   } catch (error) {
-    waiting.remove();
+    finishLive();
+    live.text = '';
     addMessage('assistant', '请求失败：' + error.message, true);
   } finally {
-    monitor.stop();
     busy(false);
     send.disabled = false;
     input.disabled = false;
@@ -95,15 +161,15 @@ document.querySelector('#memory-save').addEventListener('click', async () => {
   } catch (error) { memoryStatus.textContent = error.message; }
 });
 
-const chooser = document.querySelector('#sessions');
+const sessionList = document.querySelector('#session-list');
 const createButton = document.querySelector('#create');
 const compactButton = document.querySelector('#compact');
-const notice = document.querySelector('#notice');
-const welcome = document.querySelector('#welcome');
-let sessionId;
+const workspace = document.querySelector('#workspace');
 
-async function api(url, method='GET') {
-  const response = await fetch(url, {method, cache:'no-store'});
+document.querySelector('#ws-toggle').onclick = () => workspace.classList.toggle('open');
+
+async function api(url, method='GET', body) {
+  const response = await fetch(url, {method, cache:'no-store', body});
   const value = await response.json();
   if (!response.ok) throw Object.assign(new Error(value.detail || '请求失败'), {status:response.status});
   return value;
@@ -111,17 +177,30 @@ async function api(url, method='GET') {
 
 function busy(value) {
   pending = value;
-  for (const el of [send,input,chooser,createButton,compactButton]) el.disabled = value;
+  for (const el of [send, input, createButton, compactButton]) el.disabled = value;
+}
+
+async function loadSessions() {
+  const list = await api('/api/sessions');
+  sessionList.replaceChildren(...list.map(item => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'session-item' + (item.id === sessionId ? ' on' : '');
+    button.textContent = item.title;
+    button.onclick = () => { if (!pending && item.id !== sessionId) openSession(item.id); };
+    return button;
+  }));
+  return list;
 }
 
 async function openSession(id, create=false) {
   busy(true);
   notice.textContent = '正在加载…';
   try {
-    let list = await api('/api/sessions');
+    let list = await loadSessions();
     if (create || !list.length) {
       id = (await api('/api/sessions','POST')).id;
-      list = await api('/api/sessions');
+      list = await loadSessions();
     }
     if (!list.some(item => item.id === id)) id = list[0].id;
     let items;
@@ -134,23 +213,21 @@ async function openSession(id, create=false) {
         await new Promise(resolve => setTimeout(resolve, 1500));
       }
     }
-    chooser.replaceChildren(...list.map(item => new Option(item.title + ' · ' + item.id.slice(0,6),item.id)));
-    chooser.value = sessionId = id;
-    localStorage.setItem('my-agent-session',id);
+    sessionId = id;
+    loadSessions();
     messages.replaceChildren(welcome);
+    records.length = 0;
+    runs.clear();
+    resetPanels();
+    notice.textContent = '';
     for (const item of items) {
-      const row = addMessage(item.role,item.content);
-      if (item.monitor?.length) {
-        const monitor = createMonitor(null, row);
-        item.monitor.forEach(monitor.update);
-        monitor.stop();
-      }
-      for (const e of item.contexts || []) addContext(row, e, false);
+      addMessage(item.role, item.content);
+      for (const event of item.contexts || []) pushContext(event);
+      for (const run of item.monitor || []) updateRun(run);
     }
     messages.scrollTop = messages.scrollHeight;
-    notice.textContent = '';
+    refreshPlan();
   } catch (error) {
-    chooser.value = sessionId || '';
     notice.textContent = error.message;
   } finally {
     busy(false);
@@ -158,192 +235,182 @@ async function openSession(id, create=false) {
   }
 }
 createButton.onclick = () => openSession(null,true);
-chooser.onchange = () => openSession(chooser.value);
 compactButton.onclick = async () => {
   if (pending || !sessionId) return;
   busy(true);
   notice.textContent = '正在生成摘要…';
   try {
     const data = await api('/api/sessions/' + sessionId + '/compact','POST');
-    const row = [...messages.querySelectorAll('.message.user')].at(-1);
-    if (row) for (const e of data.contexts || []) addContext(row, e, true);
+    for (const event of data.contexts || []) pushContext(event);
     notice.textContent = '已全量压缩，原记录仍可回看';
   } catch (error) {
     notice.textContent = error.message;
   } finally { busy(false); }
 };
-openSession(localStorage.getItem('my-agent-session'));
 
-async function readStream(response, update) {
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = '', result;
-  while (true) {
-    const {done, value} = await reader.read();
-    if (done) break;
-    const lines = (buffer + value).split('\n');
-    buffer = lines.pop();
-    for (const line of lines) {
-      const event = JSON.parse(line);
-      if (event.error) throw new Error(event.error);
-      if (event.result) result = event.result;
-      else update(event);
-    }
-  }
-  if (!result) throw new Error('连接中断，未收到最终回答');
-  return result;
+// ---- 工作区：主线计划 ----
+const planBody = document.querySelector('#plan-body');
+const planBadge = document.querySelector('#plan-badge');
+const STATUS_CLASS = {'待开始': 'st-wait', '进行中': 'st-doing', '完成': 'st-done', '失败': 'st-bad', '异常': 'st-bad'};
+
+async function refreshPlan() {
+  let plan = null;
+  try { plan = await api('/api/sessions/' + sessionId + '/plan'); } catch (error) { /* 会话可能刚切换 */ }
+  renderPlan(plan);
 }
 
-function createMonitor(waiting, historyRow) {
-  const panel = document.createElement('details');
-  panel.className = 'monitor';
-  panel.open = !historyRow;
-  panel.innerHTML = '<summary>子智能体监控 <span></span></summary><div class="runs"></div>';
-  const rows = new Map();
-  let origin, timer;
-  function draw() {
-    let active = 0, queued = 0, total = 0, estimated = false;
-    const now = Math.max(...Array.from(rows.values(), r =>
-      r.event.at + (r.event.done ? 0 : (performance.now() - r.received) / 1000)));
-    for (const r of rows.values()) {
-      const e = r.event;
-      if (!e.done) e.state === '排队中' ? queued++ : active++;
-      total += e.inputs + e.outputs;
-      estimated ||= e.estimated;
-      const end = e.done ? e.at : now;
-      const range = Math.max(now - origin, 0.001);
-      r.bar.style.marginLeft = 100 * ((r.start ?? end) - origin) / range + '%';
-      r.bar.style.width = 100 * (end - (r.start ?? end)) / range + '%';
-      r.time.textContent = r.start == null ? '等待 ' + (end-r.queued).toFixed(1)+'s' :
-        '+' + (r.start-origin).toFixed(1) + 's 开始 · 用时 ' + (end-r.start).toFixed(1)+'s';
-    }
-    panel.querySelector('summary span').textContent =
-      '执行中 ' + active + ' · 排队 ' + queued + ' · 已结束 ' + (rows.size-active-queued) +
-      ' · ' + (estimated ? '约 ' : '') + total.toLocaleString() + ' Tokens';
-    if (waiting?.isConnected) waiting.querySelector('.bubble').textContent =
-      active || queued ? '等待子智能体返回…' : '主智能体正在处理结果…';
+function renderPlan(plan) {
+  if (!plan) {
+    planBody.className = 'ws-body ws-empty';
+    planBody.textContent = '当前会话暂无活动计划';
+    planBadge.textContent = '';
+    return;
   }
-  function update(e) {
-    const follow = messages.scrollHeight - messages.scrollTop - messages.clientHeight < 90;
-    if (!rows.size) {
-      if (historyRow) historyRow.after(panel);
-      else waiting.before(panel);
-      origin = e.queued ?? e.at;
-      if (!historyRow) timer = setInterval(draw, 250);
-    }
-    let r = rows.get(e.run);
-    if (!r) {
-      const el = document.createElement('article');
-      el.innerHTML = '<header><b></b><strong></strong></header><details><summary></summary><code></code></details>' +
-        '<div class="track"><i></i></div><small></small><div class="metrics"></div><div class="calls"></div>';
-      panel.querySelector('.runs').append(el);
-      r = {el, queued:e.queued ?? e.at, start:e.started, bar:el.querySelector('i'), time:el.querySelector('small')};
-      rows.set(e.run, r);
-      el.querySelector('b').textContent = '委派 ' + String(rows.size).padStart(2,'0');
-      el.querySelector('summary').textContent = e.prompt;
-    }
-    r.event = e;
-    r.received = performance.now();
-    if (!e.done && e.state !== '排队中') r.start ??= e.at;
-    const el = r.el;
-    el.dataset.phase = !e.done ? 'live' : e.state === '完成' ? 'ok' : 'warn';
-    el.querySelector('strong').textContent = e.state + (e.error ? ' · '+e.error : '');
-    el.querySelector('code').textContent = e.agent_id || '尚未分配 ID';
-    el.querySelector('.metrics').textContent = '第 ' + e.step + (e.limit ? ' / '+e.limit : '') +
-      ' 步 · ' + (e.estimated ? '约 ' : '') + (e.inputs+e.outputs).toLocaleString() +
-      ' Tokens（输入 ' + e.inputs + ' / 输出 ' + e.outputs + '）';
-    el.querySelector('.calls').textContent = e.tools.map(t =>
-      '第 ' + t.step + ' 步 · ' + t.name + ' · ' + t.status).join('\n') || '暂无工具调用';
-    draw();
-    if (!historyRow && follow) messages.scrollTop = messages.scrollHeight;
+  const done = plan.tasks.filter(t => t.status === '完成').length;
+  planBadge.textContent = done + ' / ' + plan.tasks.length;
+  planBody.className = 'ws-body';
+  planBody.replaceChildren();
+  const goal = document.createElement('div');
+  goal.className = 'plan-goal';
+  goal.textContent = plan.goal;
+  planBody.append(goal);
+  for (const task of plan.tasks) {
+    const row = document.createElement('div');
+    row.className = 'plan-row';
+    const chip = document.createElement('span');
+    chip.className = 'st ' + (STATUS_CLASS[task.status] || 'st-wait');
+    chip.textContent = task.status;
+    const name = document.createElement('div');
+    name.className = 'plan-name';
+    name.textContent = task.name;
+    const desc = document.createElement('div');
+    desc.className = 'plan-desc';
+    desc.textContent = task.description;
+    name.append(desc);
+    row.append(chip, name);
+    planBody.append(row);
   }
-  function stop() {
-    clearInterval(timer);
-    for (const r of rows.values()) {
-      if (!r.event.done) update({...r.event, state:'连接中断', done:true,
-        at:r.event.at + (performance.now()-r.received)/1000});
-    }
-  }
-  return {update, stop};
 }
 
-// 每个用户轮次一个面板。查看旧请求时，新事件只更新下拉列表。
-const contextPanels = new WeakMap();
-function addContext(row, event, live) {
-  if (!contextPanels.has(row)) {
-    const panel = document.createElement('details');
-    panel.className = 'ctx';
-    panel.innerHTML = '<summary>上下文用量 <span></span></summary><div class="ctx-body">' +
-      '<select aria-label="选择模型请求"></select><div class="ctx-view"></div></div>';
-    row.after(panel);
-    const select = panel.querySelector('select');
-    const records = [];
-    const render = () => renderContext(panel.querySelector('.ctx-view'), records[select.selectedIndex]);
-    select.onchange = render;
-    panel.ontoggle = () => { if (panel.open) render(); };
-    contextPanels.set(row, {panel, select, records, render});
+// ---- 工作区：执行活动 ----
+const activityBody = document.querySelector('#activity-body');
+const activityBadge = document.querySelector('#activity-badge');
+const runs = new Map();
+
+function resetPanels() {
+  planBody.className = 'ws-body ws-empty';
+  planBody.textContent = '当前会话暂无活动计划';
+  planBadge.textContent = '';
+  activityBody.replaceChildren();
+  activityBody.className = 'ws-body ws-empty';
+  activityBody.textContent = '发送消息后显示执行过程';
+  activityBadge.textContent = '';
+  records.length = 0;
+  contextBody.className = 'ws-body ws-empty';
+  contextBody.textContent = '发送消息后显示 token 构成';
+}
+
+function fmtTokens(n) { return Number(n || 0).toLocaleString(); }
+
+function updateRun(event) {
+  let run = runs.get(event.run);
+  if (!run) {
+    activityBody.classList.remove('ws-empty');
+    const card = document.createElement('article');
+    card.className = 'run';
+    card.innerHTML = '<header><b></b><strong></strong></header><div class="run-prompt"></div>' +
+      '<div class="run-metrics"></div><div class="run-tools"></div>';
+    activityBody.append(card);
+    run = {card, el: {}};
+    runs.set(event.run, run);
   }
-  const {panel, select, records, render} = contextPanels.get(row);
-  const follow = !panel.open || select.selectedIndex === records.length - 1;
+  const el = run.el;
+  const main = !event.agent_id;
+  if (run.main === undefined) {
+    run.main = main;
+    run.index = Array.from(runs.values()).filter(r => r !== run && r.main === main).length + 1;
+  }
+  run.card.querySelector('b').textContent = main ? '主任务' : '委派 ' + String(run.index).padStart(2,'0');
+  run.card.querySelector('header strong').textContent = event.state + (event.error ? ' · ' + event.error : '');
+  run.card.dataset.phase = !event.done ? 'live' : (event.state === '完成' ? 'ok' : 'warn');
+  const prompt = run.card.querySelector('.run-prompt');
+  prompt.textContent = event.prompt || '';
+  prompt.title = event.prompt || '';
+  run.card.querySelector('.run-metrics').textContent =
+    '第 ' + event.step + (event.limit ? ' / ' + event.limit : '') + ' 步 · ' +
+    (event.estimated ? '约 ' : '') + fmtTokens(event.inputs + event.outputs) + ' Tokens（输入 ' +
+    fmtTokens(event.inputs) + ' / 输出 ' + fmtTokens(event.outputs) + '）';
+  run.card.querySelector('.run-tools').textContent = (event.tools || []).map(t =>
+    '第 ' + t.step + ' 步 · ' + t.name + ' · ' + t.status).join('\n') || '暂无工具调用';
+  run.eventDone = !!event.done;
+  const active = Array.from(runs.values()).filter(r => !r.eventDone).length;
+  activityBadge.textContent = active ? '执行中 ' + active : runs.size + ' 项';
+}
+
+// ---- 工作区：上下文用量 ----
+const contextBody = document.querySelector('#context-body');
+const records = [];
+const CTX_COLORS = ['#c96442','#15765d','#cf8038','#5384cc','#b6609a','#849241','#72658c','#439dac','#996c46','#555b73','#9f91d2'];
+
+function pushContext(event) {
+  if (!records.length) contextBody.classList.remove('ws-empty');
   records.push(event);
-  const agent = event.agent_id ? '子智能体 ' + event.agent_id.slice(0,8) + ' · 步骤 ' + event.step : '主智能体';
-  const label = event.mode === 'manual' ? '手动压缩后 · 非模型请求' :
-    agent + (event.mode === 'summary' ? ' · 生成摘要' : '');
-  const compressed = 'summary' in event.report || 'duplicates' in event.report;
-  select.add(new Option(records.length + ' · ' + label + ' · ' + event.total.toLocaleString() +
-    ' Tokens' + (compressed ? ' · 已触发压缩' : '')));
-  if (follow) select.selectedIndex = records.length - 1;
-  const calls = records.filter(e => e.mode !== 'manual').length;
-  const triggers = records.filter(e => 'summary' in e.report || 'duplicates' in e.report).length;
-  panel.querySelector('summary span').textContent = calls + ' 次请求 · ' +
-    (triggers ? triggers+' 次压缩' : '未触发压缩') + ' · 最新 ' + (100*event.total/event.window).toFixed(1)+'%';
-  if (live && records.length === 1) panel.open = true;
-  if (panel.open && follow) render();
+  renderContext(event);
 }
 
-function renderContext(view, e) {
-  if (!e) return;
-  const fmt = n => n.toLocaleString();
-  const report = e.report;
-  const delta = n => n < 0 ? '增加 '+fmt(-n) : '释放 '+fmt(n);
-  view.replaceChildren();
-  function line(cls, left, right) {
-    const div = document.createElement('div');
-    div.className = cls;
-    for (const text of [left,right]) {
-      const span = document.createElement('span');
-      span.textContent = text;
-      div.append(span);
-    }
-    view.append(div);
-    return div;
-  }
-  line('ctx-heading', '预计输入 '+fmt(e.total)+' / '+fmt(e.window)+' Tokens',
-    (100*e.total/e.window).toFixed(1)+'%');
-  const meter = line('ctx-meter','','');
-  const colors = ['#6553d9','#0d9286','#cf8038','#5384cc','#b6609a','#849241','#72658c','#439dac','#996c46','#555b73','#9f91d2'];
-  Object.entries(e.parts).filter(([,n])=>n).sort((a,b)=>b[1]-a[1]).forEach(([key,n],i)=>{
-    const color = colors[i%colors.length];
+function renderContext(event) {
+  contextBody.replaceChildren();
+  contextBody.className = 'ws-body ctx-view';
+  const label = document.createElement('div');
+  label.className = 'ctx-meta';
+  const agent = event.agent_id ? '子智能体 ' + event.agent_id.slice(0,8) + ' · 步骤 ' + event.step : '主智能体';
+  label.textContent = (records.length + ' · ' + agent + ' · ' +
+    (event.mode === 'summary' ? '生成摘要' : event.mode === 'manual' ? '手动压缩' : '模型请求')) +
+    ' · ' + fmtTokens(event.total) + ' Tokens（' + (100*event.total/event.window).toFixed(1) + '%）';
+  contextBody.append(label);
+
+  const meter = document.createElement('div');
+  meter.className = 'ctx-meter';
+  const entries = Object.entries(event.parts).filter(([,n])=>n).sort((a,b)=>b[1]-a[1]);
+  entries.forEach(([key,n],i)=>{
     const segment = document.createElement('i');
-    segment.style.background = color;
-    segment.style.width = (100*n/e.window)+'%';
+    segment.style.background = CTX_COLORS[i%CTX_COLORS.length];
+    segment.style.width = (100*n/event.window)+'%';
     meter.append(segment);
-    const entry = line('ctx-part', key, fmt(n));
-    entry.style.setProperty('--dot',color);
   });
-  if (e.mode === 'summary') {
-    line('ctx-heading','独立摘要请求','不参与递归压缩');
-  } else {
+  contextBody.append(meter);
+
+  const line = (cls, left, right) => {
+    const div = document.createElement('div');
+    div.className = 'ctx-line ' + cls;
+    const l = document.createElement('span'); l.textContent = left;
+    const r = document.createElement('span'); r.textContent = right;
+    div.append(l, r);
+    contextBody.append(div);
+    return div;
+  };
+  const report = event.report;
+  const delta = n => n < 0 ? '增加 '+fmtTokens(-n) : '释放 '+fmtTokens(n);
+  line('ctx-strong','预计输入 '+fmtTokens(event.total)+' / '+fmtTokens(event.window),(100*event.total/event.window).toFixed(1)+'%');
+  entries.forEach(([key,n],i)=>{
+    line('ctx-part', key, fmtTokens(n)).style.setProperty('--dot', CTX_COLORS[i%CTX_COLORS.length]);
+  });
+  if (event.mode !== 'summary') {
     const triggered = 'duplicates' in report || 'summary' in report;
-    line('ctx-heading', e.mode === 'manual' ? '手动压缩' : '触发阈值 '+fmt(report.trigger),
-         triggered ? '净'+delta(report.initial-e.total) : '未触发压缩');
-    line('', '外置预处理（单独统计）',delta(e.external));
-    line('', '压缩前输入',fmt(report.initial));
+    line('ctx-strong', event.mode === 'manual' ? '手动压缩' : '触发阈值 '+fmtTokens(report.trigger),
+         triggered ? '净'+delta(report.initial-event.total) : '未触发压缩');
+    line('ctx-muted','外置预处理（单独统计）', delta(event.external));
     let before = report.initial;
-    for (const [key,label] of Object.entries({duplicates:'重复结果',duplicates_and_errors:'失败结果',micro:'微压缩',summary:'全量摘要'})) {
-      if (!(key in report)) {line('ctx-muted',label,'未执行');continue;}
-      line('',label,fmt(before)+' → '+fmt(report[key])+' · '+delta(before-report[key]));
+    for (const [key,label2] of Object.entries({duplicates:'重复结果',duplicates_and_errors:'失败结果',micro:'微压缩',summary:'全量摘要'})) {
+      if (!(key in report)) continue;
+      line('ctx-line','',label2+'：'+fmtTokens(before)+' → '+fmtTokens(report[key])+' · '+delta(before-report[key]));
       before = report[key];
     }
   }
-  line('ctx-muted','本地分词估算，非计费用量。灰色区域为剩余窗口。','');
+  line('ctx-muted','本地分词估算，非计费用量','');
 }
+
+loadSessions().then(async list => {
+  if (list.length) openSession(localStorage.getItem('my-agent-session') || list[0].id);
+  else openSession(null, true);
+}).catch(error => { notice.textContent = error.message; });
