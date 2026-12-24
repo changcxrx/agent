@@ -1,6 +1,6 @@
 import asyncio
 import json
-from .monitor import Archive, events, history
+from .monitor import Archive, current, events, history, track
 from fastapi.responses import StreamingResponse
 from pathlib import Path
 from contextlib import asynccontextmanager
@@ -68,6 +68,17 @@ def transcript(uid: UUID):
         return items
 
 
+@app.get("/api/sessions/{uid}/plan")
+def get_plan(uid: UUID):
+    path = store.ROOT / str(uid) / "todo.json"
+    if not path.is_file() or path.is_symlink():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf8"))
+    except ValueError:
+        raise HTTPException(502, "任务清单文件损坏，请删除 todo.json 后重试。")
+
+
 @app.post("/api/sessions/{uid}/compact")
 async def compact(uid: UUID):
     with store.session(uid) as log:
@@ -121,7 +132,9 @@ async def chat(request: ChatRequest):
             agent.journal = log
             token = events.set(Archive(log, events.get()))
             try:
-                reply = await agent.run(request.message)
+                # 主智能体也纳入监控，执行活动面板需要它的运行事件。
+                with track(request.message, None):
+                    reply = await agent.run(request.message)
             finally:
                 events.reset(token)
             return {"reply": reply, "compressed": log.rotated}

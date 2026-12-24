@@ -1,9 +1,12 @@
+import asyncio
 import unittest
 from unittest.mock import patch, AsyncMock
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
 from langchain_core.tools import tool
 from my_agent.agent.manus import Manus
+from my_agent.agent.tool_call import ToolCallAgent
 from my_agent.mcp.client import load_mcp_tools
+from my_agent.monitor import Progress, current, events
 from my_agent.tools.offline import add, current_time, text_statistics
 from my_agent.tools.online import search_location, current_weather, search_wikipedia
 
@@ -55,6 +58,64 @@ class AgentTest(unittest.IsolatedAsyncioTestCase):
                 client.return_value.get_tools = AsyncMock(return_value=["tool"])
                 self.assertEqual(await load_mcp_tools(), ["tool"])
                 self.assertEqual(client.call_args.args[0]["deepwiki"]["url"], "https://example.com/mcp")
+
+
+class ChunkModel:
+    def __init__(self, chunks):
+        self.chunks = iter(chunks)
+        self.seen = []
+    def bind_tools(self, tools):
+        return self
+    async def astream(self, messages):
+        self.seen.append(list(messages))
+        for chunk in self.chunks:
+            yield chunk
+
+
+class StreamTest(unittest.IsolatedAsyncioTestCase):
+    async def test_stream_aggregates_tokens_and_tool_calls(self):
+        queue = asyncio.Queue()
+        token = events.set(queue)
+        try:
+            model = ChunkModel([
+                AIMessageChunk(content="", tool_call_chunks=[
+                    dict(name="add", args='{"a": 2', id="1", index=0, type="tool_call_chunk")]),
+                AIMessageChunk(content="", tool_call_chunks=[
+                    dict(args=', "b": 3}', index=0, type="tool_call_chunk")]),
+                AIMessageChunk(content="完成"),
+            ])
+            agent = ToolCallAgent(model, [add], "system")
+            answer = await agent.call_model([HumanMessage("算一下")])
+        finally:
+            events.reset(token)
+        tokens = []
+        while not queue.empty():
+            event = queue.get_nowait()
+            if event["kind"] == "token":
+                tokens.append(event["text"])
+        self.assertEqual("".join(tokens), "完成")
+        self.assertEqual(answer.text, "完成")
+        self.assertEqual(answer.tool_calls[0]["args"], {"a": 2, "b": 3})
+
+    async def test_subagent_skips_streaming(self):
+        queue = asyncio.Queue()
+        model = ChunkModel([AIMessageChunk(content="片段")])
+        model.ainvoke = AsyncMock(return_value=AIMessage(content="一次性"))
+        sink = events.set(queue)
+        try:
+            progress = Progress("子任务", "uid")
+            agent = ToolCallAgent(model, [add], "system")
+            token = current.set(progress)
+            try:
+                answer = await agent.call_model([HumanMessage("算一下")])
+            finally:
+                current.reset(token)
+        finally:
+            events.reset(sink)
+        self.assertEqual(answer.content, "一次性")
+        model.ainvoke.assert_awaited_once()
+        self.assertFalse(any(e.get("kind") == "token" for e in
+                             [queue.get_nowait() for _ in range(queue.qsize())]))
 
 if __name__ == "__main__":
     unittest.main()

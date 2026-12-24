@@ -1,5 +1,5 @@
-from ..monitor import current
-from langchain_core.messages import ToolMessage
+from ..monitor import current, events
+from langchain_core.messages import AIMessage, ToolMessage
 
 from ..tools.results import make_reader
 from .react import ReActAgent
@@ -16,10 +16,27 @@ class ToolCallAgent(ReActAgent):
 
     async def think(self):
         messages = await self.context.prepare()
-        answer = await self.context.model.ainvoke(messages)
+        answer = await self.call_model(messages)
         if progress := current.get():
             progress.usage(answer, messages, self.context.schemas)
         return answer
+
+    async def call_model(self, messages):
+        """网页主智能体逐 token 流式，CLI 与子智能体保持一次性调用。"""
+        progress = current.get()
+        if events.get() is None or (progress and progress.data.get("agent_id")):
+            return await self.context.model.ainvoke(messages)
+        sink = events.get()
+        chunks = None
+        async for chunk in self.context.model.astream(messages):
+            if chunk.text:
+                run = progress.data["run"] if progress else None
+                sink.put_nowait(dict(kind="token", run=run, text=chunk.text))
+            chunks = chunk if chunks is None else chunks + chunk
+        if chunks is None:
+            return AIMessage(content="")
+        data = chunks.model_dump(exclude={"type", "chunks"})
+        return AIMessage(**data)
 
     async def invoke_tool(self, call):
         """执行一次调用，交给外层按请求顺序记录结果。"""

@@ -19,11 +19,14 @@ class Archive:
         self.queue = queue
 
     def put_nowait(self, event):
+        if self.queue is not None:
+            self.queue.put_nowait(event)
+        if event.get("kind") == "token":
+            # 逐 token 事件只供流式渲染，不进存档，避免写爆监控文件。
+            return
         self.path.parent.mkdir(mode=0o700, exist_ok=True)
         with self.path.open("a", encoding="utf8") as out:
             out.write(json.dumps(event, ensure_ascii=False) + "\n")
-        if self.queue is not None:
-            self.queue.put_nowait(event)
 
 
 def history(folder, turn_id, contexts=None):

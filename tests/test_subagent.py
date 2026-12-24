@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from my_agent.agent.manus import Manus
 from my_agent.memory.short_term import store
@@ -22,8 +22,15 @@ class ScriptedModel:
             self.calls.append((names, messages))
             return next(self.replies)
 
+        # 网页主智能体走流式；把整条回复包装成单分块。
+        def stream(messages):
+            async def gen():
+                reply = await invoke(messages)
+                yield AIMessageChunk(**reply.model_dump(exclude={"type", "chunks"}))
+            return gen()
+
         from types import SimpleNamespace
-        return SimpleNamespace(ainvoke=invoke)
+        return SimpleNamespace(ainvoke=invoke, astream=stream)
 
 
 def call(name, **args):
@@ -177,7 +184,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(contexts), 5)
         self.assertEqual(sum(bool(e["agent_id"]) for e in contexts), 3)
         self.assertTrue(all(sum(e["parts"].values()) == e["total"] for e in contexts))
-        events = [e for e in events if e.get("kind") != "context"]
+        events = [e for e in events if e.get("kind") not in ("context", "token")]
         one, two = ([e for e in events if e["prompt"] == name] for name in ("one","two"))
         self.assertEqual(two[0]["state"], "排队中")
         self.assertLessEqual(two[0]["at"], one[-1]["at"])
@@ -203,13 +210,16 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
             await chat(ChatRequest(session_id=uid, message="start"))
         items = transcript(uid)
         self.assertEqual(items[0]["contexts"], contexts)
-        self.assertEqual(items[0]["monitor"], [one[-1], two[-1]])
-        resumed = items[2]["monitor"][0]
+        # 主智能体现在也有运行事件，排在子智能体之前。
+        self.assertIsNone(items[0]["monitor"][0]["agent_id"])
+        self.assertEqual(items[0]["monitor"][1:], [one[-1], two[-1]])
+        resumed = next(m for m in items[2]["monitor"] if m["agent_id"])
         self.assertEqual(resumed["agent_id"], one[-1]["agent_id"])
         self.assertNotEqual(resumed["run"], one[-1]["run"])
-        self.assertEqual(len(items[2]["monitor"]), 1)
+        self.assertEqual(len(items[2]["monitor"]), 2)
         self.assertEqual(transcript(UUID(store.create())), [])
         path = store.ROOT / str(uid) / "monitor" / (items[2]["turn_id"] + ".jsonl")
         with path.open("a") as out:
             out.write(json.dumps(dict(resumed, done=False)) + "\n{")
-        self.assertEqual(transcript(uid)[2]["monitor"][0]["state"], "执行中断")
+        interrupted = next(m for m in transcript(uid)[2]["monitor"] if m["agent_id"])
+        self.assertEqual(interrupted["state"], "执行中断")
