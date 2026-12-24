@@ -49,14 +49,19 @@ async def summarize(history, model):
         while count(text[:n]) > budget:
             n //= 2
         data = "已有摘要：\n" + summary + "\n后续记录：\n" + text[:n]
-        messages = [SystemMessage(content=PROMPT), HumanMessage(content=data)]
+        messages = [SystemMessage(content=PROMPT + f"\n摘要控制在 {max(100, output // 3)} 个 token 以内，重点保留关键事实。"), HumanMessage(content=data)]
         progress = current.get()
         if progress:
             progress.update("压缩上下文")
         publish(messages, estimate(messages, []), limit, mode="summary")
-        answer = await model.ainvoke(messages, max_tokens=output)
+        for attempt in range(2):
+            # 推理模型的输出上限同时包含推理和正文。
+            answer = await model.ainvoke(messages, max_tokens=output if attempt == 0 else output * 4, **({"extra_body": {"enable_thinking": False}} if "qwen" in str(getattr(model, "model_name", "")).lower() else {}))
+            if progress:
+                progress.usage(answer, messages, [])
+            if answer.response_metadata.get("finish_reason") != "length":
+                break
         if progress:
-            progress.usage(answer, messages, [])
             progress.update("思考中")
         summary = answer.text.strip()
         if not summary or answer.response_metadata.get("finish_reason") == "length" or count(summary) > output:
