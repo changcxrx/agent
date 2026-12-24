@@ -32,6 +32,10 @@ def publish(messages, total, window, *, schemas=(), system=None, request=None,
             key = "历史模型回答"
             if msg.tool_calls:
                 parts["工具调用"] += tokens(msg.tool_calls)
+        elif msg.name == "team_message":
+            key = "团队来信"
+        elif msg.name == "background_result":
+            key = "后台任务结果"
         elif msg is request:
             key = "当前任务"
         elif isinstance(text, str) and text.startswith("历史摘要（仅供参考）："):

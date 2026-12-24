@@ -21,8 +21,8 @@ class Archive:
     def put_nowait(self, event):
         if self.queue is not None:
             self.queue.put_nowait(event)
-        if event.get("kind") == "token":
-            # 逐 token 事件只供流式渲染，不进存档，避免写爆监控文件。
+        if event.get("kind") in ("token", "members", "mail", "board"):
+            # 成员现状由 SQLite 维护，逐 token 事件只用于流式显示。
             return
         self.path.parent.mkdir(mode=0o700, exist_ok=True)
         with self.path.open("a", encoding="utf8") as out:
@@ -56,9 +56,9 @@ def history(folder, turn_id, contexts=None):
 
 
 class Progress:
-    def __init__(self, prompt, uid):
+    def __init__(self, prompt, uid, **fields):
         self.data = dict(run=str(uuid4()), prompt=prompt, agent_id=uid, step=0,
-                         inputs=0, outputs=0, estimated=False, tools=[])
+                         inputs=0, outputs=0, estimated=False, tools=[], **fields)
         self.update("排队中")
 
     def update(self, state, **fields):
@@ -86,11 +86,11 @@ class Progress:
 
 
 @contextmanager
-def track(prompt, uid):
+def track(prompt, uid, **fields):
     if events.get() is None:
         yield None
         return
-    progress = Progress(prompt, uid)
+    progress = Progress(prompt, uid, **fields)
     token = current.set(progress)
     try:
         yield progress
@@ -101,6 +101,7 @@ def track(prompt, uid):
         progress.update("失败", done=True, error=type(exc.__cause__ or exc).__name__)
         raise
     else:
-        progress.update("达到步数上限" if progress.data.get("limited") else "完成", done=True)
+        state = "达到步数上限" if progress.data.get("limited") else "完成"
+        progress.update("已暂停" if progress.data.get("paused") else state, done=True)
     finally:
         current.reset(token)

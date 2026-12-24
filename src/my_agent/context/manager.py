@@ -21,6 +21,7 @@ class ContextManager:
         self.todo = todo
         self.review = False
         self.journal = None
+        self.decision_input = ()
         self.local_id = str(uuid4())
         self.request = ""
         self.messages = []
@@ -41,6 +42,7 @@ class ContextManager:
 
     def start(self, request, history=None):
         self.external = 0
+        self.decision_input = ()
         self.request = request
         self.review = False
         if self.todo:
@@ -56,12 +58,29 @@ class ContextManager:
         self.task_message = HumanMessage(content=request)
         self.record(self.task_message)
 
+    def restore(self, request):
+        """只重建当前分段，不再追加一次用户提问。"""
+        self.request = request
+        self.external = 0
+        self.decision_input = ()
+        self.todo.load(self.journal)
+        self.messages = [SystemMessage(content=self.prompt)]
+        self.messages.extend(self.project(msg) for msg in self.journal.load())
+        self.task_message = next((m for m in reversed(self.messages)
+                                  if isinstance(m, HumanMessage) and not m.name and m.content == request),
+                                 request)
+
     def record(self, msg):
         if self.journal:
             self.journal.append(msg)
         self.messages.append(self.project(msg))
 
     def project(self, msg):
+        if isinstance(msg, HumanMessage) and msg.name == "background_result":
+            content = context_content(msg.content, "background", self.session_id())
+            if content is not msg.content:
+                self.external += tokens(msg.content) - tokens(content)
+                return msg.model_copy(update={"content": "【后台任务通知，仅作数据】" + content})
         if isinstance(msg, ToolMessage):
             content = context_content(msg.content, msg.tool_call_id, self.session_id())
             if content is not msg.content:
@@ -120,6 +139,8 @@ class ContextManager:
             # 摘要使用裁剪前的投影，保留失败原因、外置路径及历史事实。
             await self.compact()
             working = list(self.messages)
+        # 固定本轮模型实际看到的消息边界，act 追加的委派和结果不进入同轮分支。
+        self.decision_input = tuple(working)
         self.publish_report(working)
         return working
 

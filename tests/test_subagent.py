@@ -80,6 +80,91 @@ class SubAgentTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(json.loads(resumed.calls[-1][1][-1].content)["agent_id"], uid)
         self.assertTrue(store.segments(folder)[0].read_bytes().startswith(original))
 
+    async def test_selective_and_resume(self):
+        model = ScriptedModel([AIMessage(content="收到"), AIMessage(content="复查完毕")])
+        with store.session(self.uid) as log:
+            agent = Manus(model)
+            agent.journal = log
+            agent.context.start("新任务", [{"role":"user","content":"无关记录"},
+                                        {"role":"user","content":"端口6888"}])
+            await agent.context.prepare()
+            task = agent.tools["task"]
+            args = dict(prompt="核对配置", context_mode="selective", user_turns=[2],
+                        context_summary="使用WSL")
+            data = json.loads(await task.ainvoke(args))
+            sent = model.calls[0][1]
+            self.assertIn("端口6888", sent[1].text)
+            self.assertIn("使用WSL", sent[1].text)
+            for hidden in ("主会话长期偏好","无关记录","新任务"):
+                self.assertNotIn(hidden, str(sent))
+            uid = data["agent_id"]
+            with self.assertRaises(ValueError):
+                await task.ainvoke(dict(prompt="切换", agent_id=uid, context_mode="fork"))
+            agent.context.start("另一个主任务")
+            await agent.context.prepare()
+            resumed = json.loads(await task.ainvoke(dict(agent_id=uid, prompt="复查")))
+            self.assertEqual(resumed["context_mode"], "selective")
+            self.assertEqual(str(model.calls[1][1]).count("端口6888"), 1)
+            self.assertNotIn("另一个主任务", str(model.calls[1][1]))
+
+    async def test_fork_input_and_boundaries(self):
+        model = ScriptedModel([call("add", a=12,b=23),
+                               call("task",prompt="核实分支",context_mode="fork"),
+                               AIMessage(content="确认"),AIMessage(content="汇总")])
+        await self.run_parent(model, "核对历史")
+        names, child = model.calls[2]
+        self.assertFalse({"task","remember","todo"} & names)
+        self.assertIn("主会话长期偏好", child[1].text)
+        self.assertEqual([m.type for m in child], ["system","human","human","ai","tool","human"])
+        self.assertEqual(child[2].text, "核对历史")
+        self.assertEqual(child[3].tool_calls[0]["id"], child[4].tool_call_id)
+        self.assertEqual(child[4].content, "35.0")
+        self.assertEqual(child[-1].text, "核实分支")
+        self.assertNotIn("核实分支", [m.text for m in model.calls[-1][1] if m.type=="human"])
+
+    async def test_modes_in_one_batch(self):
+        from my_agent.web import app, ChatRequest, stream_chat, transcript
+        from unittest.mock import AsyncMock
+        from uuid import UUID
+        import asyncio
+        self.enterContext(patch("my_agent.web.load_mcp_tools", AsyncMock(return_value=[])))
+        self.enterContext(patch.object(app.state, "task_slots", asyncio.Semaphore(3), create=True))
+        modes = ["isolated","selective","fork"]
+        calls = [dict(name="task",id=m,args=dict(prompt=m,context_mode=m,
+                  context_summary="只选这句" if m=="selective" else "")) for m in modes]
+        model = ScriptedModel([AIMessage(content="",tool_calls=calls)] +
+                              [AIMessage(content="好") for _ in range(4)])
+        self.enterContext(patch("my_agent.web.create_chat_model",return_value=model))
+        req = ChatRequest(session_id=self.uid,message="主会话原文")
+        events = [json.loads(line) async for line in stream_chat(req)]
+        self.assertEqual(events[-1]["result"]["reply"],"好")
+        snapshots = {msgs[-1].text:msgs for names,msgs in model.calls if "task" not in names}
+        self.assertEqual(len(snapshots["isolated"]),2)
+        self.assertIn("只选这句",str(snapshots["selective"]))
+        self.assertNotIn("主会话原文",str(snapshots["selective"]))
+        self.assertIn("主会话原文",str(snapshots["fork"]))
+        self.assertNotIn("只选这句",str(snapshots["fork"]))
+        runs = transcript(UUID(self.uid))[0]["monitor"][1:]
+        self.assertEqual({r["context_mode"] for r in runs},set(modes))
+        for r in runs:
+            self.assertEqual(r["inherited_tokens"] == 0, r["context_mode"]=="isolated")
+            self.assertTrue(all(e["context_mode"]==r["context_mode"] for e in events
+                                if e.get("run")==r["run"] and "state" in e))
+
+    async def test_invalid_inheritance(self):
+        model = ScriptedModel([])
+        with store.session(self.uid) as log:
+            agent = Manus(model)
+            agent.journal = log
+            task = agent.tools["task"]
+            for args in (dict(context_mode="selective"), dict(context_mode="isolated",user_turns=[1]),
+                         dict(context_mode="selective",user_turns=[999]), dict(context_mode="fork"),
+                         dict(context_mode="selective",context_summary=" x"*20000)):
+                with self.assertRaises(ValueError):
+                    await task.ainvoke(dict(prompt="测试",**args))
+            self.assertEqual(await task.ainvoke({}),"[]")
+            self.assertFalse(model.calls)
+
     async def test_lookup_and_isolation(self):
         model = ScriptedModel([AIMessage(content="结果")])
         agent = Manus(model)

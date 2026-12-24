@@ -39,6 +39,20 @@ class ToolCallAgent(ReActAgent):
         return AIMessage(**data)
 
     async def invoke_tool(self, call):
+        progress = current.get()
+        if not progress:
+            return await self._invoke_tool(call)
+        # 并发批次各自保留位置，不能用 tools[-1] 标记先完成的任务。
+        tools = progress.data["tools"]
+        index = len(tools)
+        tools.append(dict(name=call["name"], step=progress.data["step"], status="调用中"))
+        progress.update("调用工具")
+        result = await self._invoke_tool(call)
+        tools[index] = {**tools[index], "status": "失败" if result.status == "error" else "成功"}
+        progress.update("处理结果")
+        return result
+
+    async def _invoke_tool(self, call):
         """执行一次调用，交给外层按请求顺序记录结果。"""
         tool = self.tools.get(call["name"])
         try:
@@ -53,13 +67,4 @@ class ToolCallAgent(ReActAgent):
 
     async def act(self, answer):
         for call in answer.tool_calls:
-            progress = current.get()
-            if progress:
-                tools = progress.data["tools"]
-                tools.append(dict(name=call["name"], step=progress.data["step"], status="调用中"))
-                progress.update("调用工具")
-            result = await self.invoke_tool(call)
-            if progress:
-                tools[-1] = {**tools[-1], "status": "失败" if result.status == "error" else "成功"}
-                progress.update("处理结果")
-            self.record(result)
+            self.record(await self.invoke_tool(call))

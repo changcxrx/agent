@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
-from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, messages_from_dict, messages_to_dict
 
 ROOT = Path(__file__).parent / "sessions"
 
@@ -84,6 +84,7 @@ class Journal:
         self.file = segments(path)[-1]
         self.rotated = False
         self.turn_id = None
+        self.flow_key = None
 
     def transcript(self):
         for file in segments(self.path):
@@ -91,14 +92,28 @@ class Journal:
                 if item["role"] in ("user", "assistant") and not item.get("tool_calls"):
                     yield item
 
+    def seed(self, mode, prompt, messages):
+        """只给空白子会话写一次起点。第一行的 content 用作子任务列表标题。"""
+        if self.file.stat().st_size:
+            raise SessionError("只能初始化新子会话")
+        self._append(dict(role="inheritance", mode=mode, content=prompt,
+                          messages=messages_to_dict(messages)))
+
     def load(self, recover=True):
         messages = []
         pending = set()
         for item in rows(self.file):
             item.pop("turn_id", None)
+            item.pop("flow_key", None)
             role = item.pop("role")
-            if role == "summary":
+            if role == "inheritance":
+                messages.extend(messages_from_dict(item["messages"]))
+            elif role == "summary":
                 messages.append(HumanMessage(content="历史摘要（仅供参考）：\n" + item["content"]))
+            elif role == "team_message":
+                messages.append(HumanMessage(name="team_message", **item))
+            elif role == "background":
+                messages.append(HumanMessage(name="background_result", **item))
             elif role == "user":
                 messages.append(HumanMessage(**item))
             elif role == "assistant":
@@ -119,12 +134,21 @@ class Journal:
         item = dict(content=msg.content)
         if isinstance(msg, AIMessage):
             item.update(role="assistant", tool_calls=msg.tool_calls)
+            if self.flow_key:
+                item["flow_key"] = self.flow_key
         elif isinstance(msg, ToolMessage):
             item.update(role="tool", tool_call_id=msg.tool_call_id, status=msg.status, name=msg.name)
+        elif msg.name == "team_message":
+            item.update(role="team_message", id=msg.id)
+        elif msg.name == "background_result":
+            item.update(role="background", id=msg.id)
         else:
             item.update(role="user")
             if self.turn_id:
                 item["turn_id"] = self.turn_id
+        self._append(item)
+
+    def _append(self, item):
         with self.file.open("a", encoding="utf8") as stream:
             stream.write(encode(item))
             stream.flush()
