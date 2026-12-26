@@ -57,13 +57,16 @@ function flushLive() {
   messages.scrollTop = messages.scrollHeight;
 }
 
-function finishLive() {
+function finishLive(finalText = null) {
   if (live.raf) { cancelAnimationFrame(live.raf); live.raf = 0; }
   if (live.row) {
-    live.body.innerHTML = md(live.text);
+    live.body.innerHTML = md(finalText === null ? live.text : finalText);
+    const row = live.row;
     live.row = live.body = null;
     live.text = '';
+    return row;
   }
+  return null;
 }
 
 async function readStream(response, onEvent) {
@@ -142,7 +145,7 @@ async function submitMessage(text, resume=null) {
   flowBadge.textContent = '运行中';
   if (!resume) addMessage('user', text);
   input.value = '';
-  input.style.height = 'auto';
+  resizeComposer();
   try {
     const response = await fetch('/api/chat/stream', {
       method: 'POST',
@@ -162,8 +165,8 @@ async function submitMessage(text, resume=null) {
       else if (event.kind === 'members') renderMembers(event.members);
       else if (event.run) updateRun(event);
     });
-    finishLive();
-    if (data.reply !== null) addMessage('assistant', data.reply);
+    const completedRow = finishLive(data.reply);
+    if (data.reply !== null && !completedRow) addMessage('assistant', data.reply);
     if (data.compressed) notice.textContent = '已自动压缩，原记录仍可回看';
     loadSessions();
     refreshPlan();
@@ -181,9 +184,31 @@ async function submitMessage(text, resume=null) {
     else input.focus();
   }
 }
-form.addEventListener('submit', event => {event.preventDefault(); submitMessage(input.value);});
+form.addEventListener('submit', event => {event.preventDefault();
+  if (!commands.hidden || input.value.toLowerCase() === '/compact' || input.value === '/全量压缩') {
+    compactButton.click();
+    return;
+  }
+  submitMessage(input.value);});
 input.addEventListener('keydown', event => {if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {event.preventDefault(); form.requestSubmit();}});
-input.addEventListener('input', () => {input.style.height = 'auto'; input.style.height = Math.min(input.scrollHeight, 160) + 'px';});
+function resizeComposer() {
+  const top = input.scrollTop;
+  input.style.overflowY = 'hidden';
+  input.style.height = 'auto';
+  const border = input.offsetHeight - input.clientHeight;
+  input.style.height = (input.scrollHeight + border) + 'px';
+  if (input.scrollHeight > input.clientHeight) {
+    input.style.overflowY = 'auto';
+    input.scrollTop = top;
+  }
+}
+input.addEventListener('input', resizeComposer);
+let composerWidth;
+new ResizeObserver(([entry]) => {
+  if (entry.contentRect.width === composerWidth) return;
+  composerWidth = entry.contentRect.width;
+  resizeComposer();
+}).observe(form);
 document.querySelectorAll('[data-prompt]').forEach(button => button.addEventListener('click', () => submitMessage(button.dataset.prompt)));
 
 const memoryDialog = document.querySelector('#memory-dialog');
@@ -225,6 +250,16 @@ const createButton = document.querySelector('#create');
 const compactButton = document.querySelector('#compact');
 const workspace = document.querySelector('#workspace');
 
+const sidebar = document.querySelector('#sidebar');
+const sideToggle = document.querySelector('#sidebar-toggle');
+function showSidebar(show) {
+  sidebar.hidden = !show;
+  sideToggle.setAttribute('aria-expanded', String(show));
+}
+const narrow = matchMedia('(max-width: 640px)');
+showSidebar(!narrow.matches);
+narrow.onchange = () => showSidebar(!narrow.matches);
+sideToggle.onclick = () => showSidebar(sidebar.hidden);
 document.querySelector('#ws-toggle').onclick = () => workspace.classList.toggle('open');
 
 async function api(url, method='GET', body) {
@@ -236,6 +271,7 @@ async function api(url, method='GET', body) {
 
 function busy(value) {
   pending = value;
+  if (value) commands.hidden = true;
   for (const el of [send, input, compactButton]) el.disabled = value || Boolean(checkpoint);
   for (const el of [createButton, flowPause, flowResume, flowEnd]) el.disabled = value;
 }
@@ -274,6 +310,7 @@ async function openSession(id, create=false) {
       }
     }
     sessionId = id;
+    if (narrow.matches) showSidebar(false);
     loadSessions();
     messages.replaceChildren(welcome);
     records.length = 0;
@@ -305,7 +342,36 @@ async function openSession(id, create=false) {
   }
 }
 createButton.onclick = () => openSession(null,true);
+const commands = document.querySelector('#commands');
+function showCommands() {
+  const value = input.value.toLowerCase();
+  commands.hidden = input.disabled || !value.startsWith('/') ||
+    !['/compact', '/全量压缩'].some(name => name.startsWith(value));
+}
+input.addEventListener('input', showCommands);
+input.addEventListener('click', showCommands);
+form.addEventListener('keydown', event => {
+  if (event.isComposing || commands.hidden) return;
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    commands.hidden = true;
+    input.focus();
+  } else if (['ArrowDown','ArrowUp'].includes(event.key)) {
+    event.preventDefault();
+    (event.target === input ? compactButton : input).focus();
+  }
+});
+document.addEventListener('pointerdown', event => {
+  if (!form.contains(event.target)) commands.hidden = true;
+});
+form.addEventListener('focusout', event => {
+  if (event.relatedTarget && !form.contains(event.relatedTarget)) commands.hidden = true;
+});
 compactButton.onclick = async () => {
+  if (pending || !sessionId || checkpoint) return;
+  commands.hidden = true;
+  input.value = '';
+  resizeComposer();
   if (pending || !sessionId) return;
   busy(true);
   notice.textContent = '正在生成摘要…';
@@ -315,7 +381,7 @@ compactButton.onclick = async () => {
     notice.textContent = '已全量压缩，原记录仍可回看';
   } catch (error) {
     notice.textContent = error.message;
-  } finally { busy(false); }
+  } finally { busy(false); input.focus(); }
 };
 
 // ---- 工作区：主线计划 ----

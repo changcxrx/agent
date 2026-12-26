@@ -18,7 +18,7 @@ body{margin:0}
 .brand{display:flex;align-items:center;gap:10px;padding:2px 6px 8px}
 .brand-icon{display:grid;place-items:center;background:var(--accent);color:#fff;border-radius:11px;width:36px;height:36px;font-size:20px;flex:none}
 .brand strong{display:block;font-size:15px}
-.brand span{display:block;font-size:11px;color:var(--muted);margin-top:2px}
+.brand div span{display:block;font-size:11px;color:var(--muted);margin-top:2px}
 .new-chat{border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:10px;padding:9px 12px;font-size:13px;font-weight:600;cursor:pointer;text-align:left}
 .new-chat:hover{border-color:var(--accent)}
 .session-list{flex:1;overflow-y:auto;display:flex;flex-direction:column;gap:4px;margin:0 -4px;padding:0 4px}
@@ -77,7 +77,7 @@ body{margin:0}
 /* 输入区 */
 .composer-area{padding:10px max(24px,calc((100% - 760px)/2)) 16px}
 .composer{display:flex;gap:10px;align-items:flex-end}
-.composer textarea{flex:1;resize:none;border:1px solid var(--border);border-radius:14px;padding:12px 14px;font:inherit;font-size:14px;background:var(--surface);color:var(--text);max-height:160px;outline:none}
+.composer textarea{flex:1;resize:none;border:1px solid var(--border);border-radius:14px;padding:12px 14px;font:inherit;font-size:14px;background:var(--surface);color:var(--text);line-height:20px;max-height:calc(3lh + 26px);overflow-y:hidden;outline:none}
 .composer textarea:focus{border-color:var(--accent)}
 .composer #send{width:44px;height:44px;flex:none;border:0;border-radius:13px;background:var(--accent);color:#fff;font-size:18px;cursor:pointer}
 .composer #send:disabled{opacity:.5}
@@ -175,3 +175,21 @@ body{margin:0}
 #flow-option{cursor:pointer}
 #flow-pause{accent-color:var(--accent);margin:0}
 #flow-resume{background:var(--accent);color:white}
+
+.sidebar[hidden],#ws-toggle{display:none}
+#sidebar-toggle{display:grid;place-items:center;padding:0;flex:none;color:var(--text)}
+.composer{position:relative}
+.composer textarea{min-width:0}
+#commands{position:absolute;bottom:calc(100% + 8px);left:0;width:min(420px,100%);padding:5px;background:var(--surface);border:1px solid var(--border);border-radius:14px;box-shadow:0 6px 24px #0002;z-index:3}
+#compact{display:flex;width:100%;align-items:center;gap:12px;border:0;border-radius:10px;padding:12px;background:var(--surface-muted);color:var(--text);cursor:pointer;text-align:left;font:inherit;font-size:14px}
+#compact svg,#compact code{color:var(--accent)}
+#compact code{font-size:12px;margin-left:6px}
+#compact small{display:block;color:var(--muted);margin-top:4px}
+#compact kbd{margin-left:auto;color:var(--muted)}
+#compact:hover,#compact:focus-visible{outline:1px solid var(--accent)}
+@media(max-width:1023px){#ws-toggle{display:block}}
+@media(max-width:640px){
+.sidebar{position:absolute;inset:0 auto 0 0;z-index:5;box-shadow:4px 0 16px #0002}
+.app:has(.sidebar:not([hidden])) #sidebar-toggle{position:absolute;left:226px;z-index:6}
+.composer-area{padding-inline:12px}
+}
